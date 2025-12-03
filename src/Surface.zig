@@ -2186,6 +2186,23 @@ fn copySelectionToClipboards(
             });
         },
 
+        .rtf => {
+            var formatter: ScreenFormatter = .init(self.io.terminal.screens.active, opts: {
+                var copy = opts;
+                copy.emit = .rtf;
+                break :opts copy;
+            });
+            formatter.content = .{ .selection = sel };
+            try formatter.format(&aw.writer);
+
+            // Note: We don't apply codepoint mappings to RTF format since RTF
+            // has its own character encoding system
+            try contents.append(alloc, .{
+                .mime = "text/rtf",
+                .data = try aw.toOwnedSliceSentinel(0),
+            });
+        },
+
         .mixed => {
             // First, generate plain text with codepoint mappings applied
             var formatter: ScreenFormatter = .init(self.io.terminal.screens.active, opts);
@@ -2216,6 +2233,29 @@ fn copySelectionToClipboards(
             // Note: We don't apply codepoint mappings to HTML format
             try contents.append(alloc, .{
                 .mime = "text/html",
+                .data = try aw.toOwnedSliceSentinel(0),
+            });
+
+            assert(aw.written().len == 0);
+            // Third, generate RTF without codepoint mappings
+            formatter = .init(self.io.terminal.screens.active, opts: {
+                var copy = opts;
+                copy.emit = .rtf;
+
+                // We purposely don't emit background/foreground for mixed
+                // mode because the RTF contents is often used for rich text
+                // input and with trimmed spaces it looks pretty bad.
+                copy.background = null;
+                copy.foreground = null;
+
+                break :opts copy;
+            });
+            formatter.content = .{ .selection = sel };
+            try formatter.format(&aw.writer);
+
+            // Note: We don't apply codepoint mappings to RTF format
+            try contents.append(alloc, .{
+                .mime = "text/rtf",
                 .data = try aw.toOwnedSliceSentinel(0),
             });
         },

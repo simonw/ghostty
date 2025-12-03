@@ -51,10 +51,19 @@ pub const Format = enum {
     /// CSS white-space: pre or pre-wrap to preserve spacing and alignment.
     html,
 
+    /// RTF (Rich Text Format) output.
+    ///
+    /// This emits a complete RTF document with color table and font table.
+    /// Colors are collected during formatting and emitted in the color table.
+    /// Styles are emitted using RTF control words (\b, \i, \ul, etc.).
+    ///
+    /// Newlines are emitted as \line control words.
+    rtf,
+
     pub fn styled(self: Format) bool {
         return switch (self) {
             .plain => false,
-            .html, .vt => true,
+            .html, .vt, .rtf => true,
         };
     }
 };
@@ -110,6 +119,7 @@ pub const Options = struct {
     pub const plain: Options = .{ .emit = .plain };
     pub const vt: Options = .{ .emit = .vt };
     pub const html: Options = .{ .emit = .html };
+    pub const rtf: Options = .{ .emit = .rtf };
 };
 
 /// Maps byte positions in formatted output to PageList pins.
@@ -271,6 +281,9 @@ pub const TerminalFormatter = struct {
                     }
                     try writer.writeAll("}</style>");
                 },
+
+                // RTF doesn't need palette emission - colors are embedded in the document
+                .rtf => break :palette,
             }
 
             // If we have a pin_map, add the bytes we wrote to map.
@@ -558,6 +571,9 @@ pub const ScreenFormatter = struct {
             // HTML doesn't preserve any screen state because it has
             // nothing to do with rendering.
             .html => return,
+
+            // RTF doesn't preserve screen state either
+            .rtf => return,
         }
 
         // Emit current SGR style state
@@ -848,6 +864,37 @@ pub const PageFormatter = struct {
         pub const empty: TrailingState = .{ .rows = 0, .cells = 0 };
     };
 
+    /// RTF state for tracking colors during formatting.
+    /// RTF requires a color table at the document start, so we need to
+    /// collect all unique colors before emitting the document.
+    const RtfState = struct {
+        /// Fixed-size array of unique colors. We limit to 256 colors
+        /// which should be more than enough for most terminal output.
+        colors: [256]color.RGB = undefined,
+        color_count: u16 = 0,
+
+        /// Maps an RGB color to its index in the color table.
+        /// Returns the existing index if found, or adds a new entry.
+        /// Index 0 is reserved for auto/default, so user colors start at 1.
+        fn getOrAddColor(self: *RtfState, rgb: color.RGB) ?u16 {
+            // Check if we already have this color
+            for (self.colors[0..self.color_count], 0..) |existing, i| {
+                if (existing.r == rgb.r and existing.g == rgb.g and existing.b == rgb.b) {
+                    return @intCast(i + 1); // +1 because index 0 is auto/default
+                }
+            }
+
+            // Add new color if we have space
+            if (self.color_count < 256) {
+                self.colors[self.color_count] = rgb;
+                self.color_count += 1;
+                return self.color_count; // Return 1-based index
+            }
+
+            return null; // No space left
+        }
+    };
+
     /// Initializes a page formatter. Other options can be set directly on the
     /// struct after initialization and before calling `format()`.
     pub fn init(page: *const Page, opts: Options) PageFormatter {
@@ -930,6 +977,13 @@ pub const PageFormatter = struct {
             return .{ .rows = blank_rows, .cells = blank_cells };
         }
 
+        // RTF requires building a color table first, so we do a pre-scan
+        // to collect all unique colors.
+        var rtf_state: RtfState = .{};
+        if (self.opts.emit == .rtf) {
+            rtf_state = self.collectRtfColors(start_y, end_y, start_x, end_x);
+        }
+
         // Wrap HTML output in monospace font styling
         switch (self.opts.emit) {
             .plain => {},
@@ -990,6 +1044,22 @@ pub const PageFormatter = struct {
                     .{ .x = 0, .y = 0 },
                     header.len,
                 ) catch return error.WriteFailed;
+            },
+
+            .rtf => {
+                // RTF header with font table and color table
+                try writer.writeAll("{\\rtf1\\ansi\\deff0");
+                try writer.writeAll("{\\fonttbl{\\f0 Menlo;}}");
+
+                // Color table: index 0 is auto/default, then our collected colors
+                try writer.writeAll("{\\colortbl;");
+                for (rtf_state.colors[0..rtf_state.color_count]) |rgb| {
+                    try writer.print("\\red{d}\\green{d}\\blue{d};", .{ rgb.r, rgb.g, rgb.b });
+                }
+                try writer.writeAll("}");
+
+                // Set default font
+                try writer.writeAll("\\f0\\fs24 ");
             },
         }
 
@@ -1056,6 +1126,9 @@ pub const PageFormatter = struct {
                     // HTML uses just \n because HTML rendering will move
                     // the cursor back.
                     .html => "\n",
+
+                    // RTF uses \line for soft line breaks (or \par for paragraphs)
+                    .rtf => "\\line ",
                 };
 
                 for (0..blank_rows) |_| try writer.writeAll(sequence);
@@ -1240,23 +1313,84 @@ pub const PageFormatter = struct {
         // If the style is non-default, we need to close our style tag.
         if (!style.default()) try self.formatStyleClose(writer);
 
-        // Close the monospace wrapper for HTML output
-        if (self.opts.emit == .html) {
-            const closing = "</div>";
-            try writer.writeAll(closing);
-            if (self.point_map) |*map| {
-                map.map.ensureUnusedCapacity(
-                    map.alloc,
-                    closing.len,
-                ) catch return error.WriteFailed;
-                map.map.appendNTimesAssumeCapacity(
-                    map.map.items[map.map.items.len - 1],
-                    closing.len,
-                );
-            }
+        // Close the wrapper for HTML/RTF output
+        switch (self.opts.emit) {
+            .html => {
+                const closing = "</div>";
+                try writer.writeAll(closing);
+                if (self.point_map) |*map| {
+                    map.map.ensureUnusedCapacity(
+                        map.alloc,
+                        closing.len,
+                    ) catch return error.WriteFailed;
+                    map.map.appendNTimesAssumeCapacity(
+                        map.map.items[map.map.items.len - 1],
+                        closing.len,
+                    );
+                }
+            },
+            .rtf => {
+                // Close RTF document
+                try writer.writeAll("}");
+            },
+            .plain, .vt => {},
         }
 
         return .{ .rows = blank_rows, .cells = blank_cells };
+    }
+
+    /// Pre-scans the page to collect all unique colors for RTF color table.
+    fn collectRtfColors(
+        self: PageFormatter,
+        start_y: size.CellCountInt,
+        end_y: size.CellCountInt,
+        start_x: size.CellCountInt,
+        end_x: size.CellCountInt,
+    ) RtfState {
+        var state: RtfState = .{};
+
+        for (start_y..end_y + 1) |y_usize| {
+            const y: size.CellCountInt = @intCast(y_usize);
+            const row: *Row = self.page.getRow(y);
+            const cells: []const Cell = self.page.getCells(row);
+
+            // Determine the x range for this row
+            const row_start_x: size.CellCountInt = if (self.rectangle or y == start_y) start_x else 0;
+            const row_end_x: size.CellCountInt = if (self.rectangle or y == end_y) end_x + 1 else self.page.size.cols;
+
+            for (cells[row_start_x..row_end_x]) |*cell| {
+                if (!cell.hasStyling()) continue;
+
+                const cell_style = self.page.styles.get(
+                    self.page.memory,
+                    cell.style_id,
+                );
+
+                // Add foreground color
+                switch (cell_style.fg_color) {
+                    .none => {},
+                    .palette => |idx| {
+                        if (self.opts.palette) |p| {
+                            _ = state.getOrAddColor(p[idx]);
+                        }
+                    },
+                    .rgb => |rgb| _ = state.getOrAddColor(rgb),
+                }
+
+                // Add background color
+                switch (cell_style.bg_color) {
+                    .none => {},
+                    .palette => |idx| {
+                        if (self.opts.palette) |p| {
+                            _ = state.getOrAddColor(p[idx]);
+                        }
+                    },
+                    .rgb => |rgb| _ = state.getOrAddColor(rgb),
+                }
+            }
+        }
+
+        return state;
     }
 
     fn writeCell(
@@ -1345,6 +1479,32 @@ pub const PageFormatter = struct {
                     },
                 }
             },
+            .rtf => {
+                // RTF special characters need escaping
+                switch (codepoint) {
+                    '\\' => try writer.writeAll("\\\\"),
+                    '{' => try writer.writeAll("\\{"),
+                    '}' => try writer.writeAll("\\}"),
+                    else => {
+                        // For RTF, emit ASCII directly, but encode non-ASCII
+                        // as \uN (signed 16-bit) followed by a placeholder char.
+                        if (codepoint < 0x80) {
+                            try writer.print("{u}", .{codepoint});
+                        } else if (codepoint <= 0x7FFF) {
+                            // Fits in signed 16-bit positive
+                            try writer.print("\\u{d}?", .{codepoint});
+                        } else if (codepoint <= 0xFFFF) {
+                            // Needs signed 16-bit representation
+                            const signed: i16 = @bitCast(@as(u16, @intCast(codepoint)));
+                            try writer.print("\\u{d}?", .{signed});
+                        } else {
+                            // Codepoints > 0xFFFF need surrogate pairs
+                            // For simplicity, emit a replacement character
+                            try writer.writeAll("\\u63?"); // '?'
+                        }
+                    },
+                }
+            },
         }
     }
 
@@ -1377,6 +1537,21 @@ pub const PageFormatter = struct {
                     .{formatter},
                 );
             },
+
+            // RTF styling: emit control words for text formatting.
+            // Colors are handled by looking up the RGB value in a temporary
+            // color state and emitting the index.
+            .rtf => {
+                if (closing) {
+                    // Reset all formatting before applying new style
+                    try writer.writeAll("\\plain\\f0\\fs24 ");
+                }
+
+                // Emit the style control words (without colors for now, colors
+                // require the state which we don't have access to here)
+                const formatter = style.formatterRtf();
+                try writer.print("{f}", .{formatter});
+            },
         }
     }
 
@@ -1388,6 +1563,7 @@ pub const PageFormatter = struct {
             .plain => return,
             .vt => "\x1b[0m",
             .html => "</div>",
+            .rtf => "\\plain\\f0\\fs24 ",
         };
 
         try writer.writeAll(str);
@@ -5818,4 +5994,198 @@ test "Page codepoint_map empty map" {
     try formatter.format(&builder.writer);
     const output = builder.writer.buffered();
     try testing.expectEqualStrings("hello world", output);
+}
+
+test "Page rtf plain text" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var builder: std.Io.Writer.Allocating = .init(alloc);
+    defer builder.deinit();
+
+    var t = try Terminal.init(alloc, .{
+        .cols = 80,
+        .rows = 24,
+    });
+    defer t.deinit(alloc);
+
+    var s = t.vtStream();
+    defer s.deinit();
+
+    try s.nextSlice("hello, world");
+
+    const pages = &t.screens.active.pages;
+    const page = &pages.pages.last.?.data;
+    var formatter: PageFormatter = .init(page, .{ .emit = .rtf });
+
+    try formatter.format(&builder.writer);
+    const output = builder.writer.buffered();
+
+    // RTF should have header and contain the text
+    try testing.expect(std.mem.startsWith(u8, output, "{\\rtf1"));
+    try testing.expect(std.mem.indexOf(u8, output, "hello, world") != null);
+    try testing.expect(std.mem.endsWith(u8, output, "}"));
+}
+
+test "Page rtf with bold" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var builder: std.Io.Writer.Allocating = .init(alloc);
+    defer builder.deinit();
+
+    var t = try Terminal.init(alloc, .{
+        .cols = 80,
+        .rows = 24,
+    });
+    defer t.deinit(alloc);
+
+    var s = t.vtStream();
+    defer s.deinit();
+
+    // Set bold
+    try s.nextSlice("\x1b[1mbold text");
+
+    const pages = &t.screens.active.pages;
+    const page = &pages.pages.last.?.data;
+    var formatter: PageFormatter = .init(page, .{ .emit = .rtf });
+
+    try formatter.format(&builder.writer);
+    const output = builder.writer.buffered();
+
+    // RTF should contain bold control word
+    try testing.expect(std.mem.indexOf(u8, output, "\\b ") != null);
+    try testing.expect(std.mem.indexOf(u8, output, "bold text") != null);
+}
+
+test "Page rtf with multiple styles" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var builder: std.Io.Writer.Allocating = .init(alloc);
+    defer builder.deinit();
+
+    var t = try Terminal.init(alloc, .{
+        .cols = 80,
+        .rows = 24,
+    });
+    defer t.deinit(alloc);
+
+    var s = t.vtStream();
+    defer s.deinit();
+
+    // Set bold, then italic, then reset
+    try s.nextSlice("\x1b[1mbold\x1b[3mitalic\x1b[0mnormal");
+
+    const pages = &t.screens.active.pages;
+    const page = &pages.pages.last.?.data;
+    var formatter: PageFormatter = .init(page, .{ .emit = .rtf });
+
+    try formatter.format(&builder.writer);
+    const output = builder.writer.buffered();
+
+    // RTF should contain bold and italic control words
+    try testing.expect(std.mem.indexOf(u8, output, "\\b ") != null);
+    try testing.expect(std.mem.indexOf(u8, output, "\\i ") != null);
+    try testing.expect(std.mem.indexOf(u8, output, "bold") != null);
+    try testing.expect(std.mem.indexOf(u8, output, "italic") != null);
+    try testing.expect(std.mem.indexOf(u8, output, "normal") != null);
+}
+
+test "Page rtf with colors" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var builder: std.Io.Writer.Allocating = .init(alloc);
+    defer builder.deinit();
+
+    var t = try Terminal.init(alloc, .{
+        .cols = 80,
+        .rows = 24,
+    });
+    defer t.deinit(alloc);
+
+    var s = t.vtStream();
+    defer s.deinit();
+
+    // Set red foreground using RGB color (38;2;r;g;b format)
+    try s.nextSlice("\x1b[38;2;255;0;0mred text");
+
+    const pages = &t.screens.active.pages;
+    const page = &pages.pages.last.?.data;
+    var opts: Options = .{ .emit = .rtf };
+    opts.palette = &t.colors.palette.current;
+    var formatter: PageFormatter = .init(page, opts);
+
+    try formatter.format(&builder.writer);
+    const output = builder.writer.buffered();
+
+    // RTF should have a color table with the red color
+    try testing.expect(std.mem.indexOf(u8, output, "\\colortbl") != null);
+    // The color table should have red (255, 0, 0)
+    try testing.expect(std.mem.indexOf(u8, output, "\\red255\\green0\\blue0;") != null);
+    try testing.expect(std.mem.indexOf(u8, output, "red text") != null);
+}
+
+test "Page rtf escapes special characters" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var builder: std.Io.Writer.Allocating = .init(alloc);
+    defer builder.deinit();
+
+    var t = try Terminal.init(alloc, .{
+        .cols = 80,
+        .rows = 24,
+    });
+    defer t.deinit(alloc);
+
+    var s = t.vtStream();
+    defer s.deinit();
+
+    // RTF special chars: backslash, braces
+    try s.nextSlice("test \\ { } text");
+
+    const pages = &t.screens.active.pages;
+    const page = &pages.pages.last.?.data;
+    var formatter: PageFormatter = .init(page, .{ .emit = .rtf });
+
+    try formatter.format(&builder.writer);
+    const output = builder.writer.buffered();
+
+    // Special characters should be escaped
+    try testing.expect(std.mem.indexOf(u8, output, "\\\\") != null);
+    try testing.expect(std.mem.indexOf(u8, output, "\\{") != null);
+    try testing.expect(std.mem.indexOf(u8, output, "\\}") != null);
+}
+
+test "Page rtf with underline styles" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var builder: std.Io.Writer.Allocating = .init(alloc);
+    defer builder.deinit();
+
+    var t = try Terminal.init(alloc, .{
+        .cols = 80,
+        .rows = 24,
+    });
+    defer t.deinit(alloc);
+
+    var s = t.vtStream();
+    defer s.deinit();
+
+    // Single underline
+    try s.nextSlice("\x1b[4munderlined");
+
+    const pages = &t.screens.active.pages;
+    const page = &pages.pages.last.?.data;
+    var formatter: PageFormatter = .init(page, .{ .emit = .rtf });
+
+    try formatter.format(&builder.writer);
+    const output = builder.writer.buffered();
+
+    // RTF should contain underline control word
+    try testing.expect(std.mem.indexOf(u8, output, "\\ul ") != null);
+    try testing.expect(std.mem.indexOf(u8, output, "underlined") != null);
 }

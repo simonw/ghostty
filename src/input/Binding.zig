@@ -926,10 +926,11 @@ pub const Action = union(enum) {
         plain,
         vt,
         html,
+        rtf,
 
         /// This type will mix multiple distinct types with a set content-type
-        /// such as text/html for html, so that the OS/application can choose
-        /// what is best when pasting.
+        /// such as text/html for html, text/rtf for rtf, so that the OS/application
+        /// can choose what is best when pasting.
         mixed,
 
         pub const default: CopyToClipboard = .mixed;

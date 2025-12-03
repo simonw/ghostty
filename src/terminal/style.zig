@@ -453,6 +453,69 @@ pub const Style = struct {
         }
     };
 
+    /// RTF formatter for inline style control words.
+    ///
+    /// This formatter emits RTF control words for text styling. Unlike VT and HTML,
+    /// RTF requires a color table to be defined at the document level. This formatter
+    /// emits color references (\cf for foreground, \highlight for background) that
+    /// reference indices in a color table that must be built separately.
+    ///
+    /// The color_index field allows the caller to specify which color table index
+    /// to use. If not set, colors are emitted with index 1 (the first user color
+    /// after the default at index 0).
+    pub const RtfFormatter = struct {
+        style: *const Style,
+
+        /// If set, palette colors will be emitted as RGB values using the
+        /// palette lookup. Otherwise palette indices are used directly.
+        palette: ?*const color.Palette = null,
+
+        /// The color table index to use for foreground color.
+        /// If null, no foreground color is emitted.
+        fg_color_index: ?u16 = null,
+
+        /// The color table index to use for background color.
+        /// If null, no background color is emitted.
+        bg_color_index: ?u16 = null,
+
+        pub fn format(
+            self: RtfFormatter,
+            writer: *std.Io.Writer,
+        ) !void {
+            // Text formatting flags
+            if (self.style.flags.bold) try writer.writeAll("\\b ");
+            if (self.style.flags.italic) try writer.writeAll("\\i ");
+
+            // Underline styles
+            switch (self.style.flags.underline) {
+                .none => {},
+                .single => try writer.writeAll("\\ul "),
+                .double => try writer.writeAll("\\uldb "),
+                .curly => try writer.writeAll("\\ulwave "),
+                .dotted => try writer.writeAll("\\uld "),
+                .dashed => try writer.writeAll("\\uldash "),
+            }
+
+            if (self.style.flags.strikethrough) try writer.writeAll("\\strike ");
+
+            // Colors - emit references to color table indices
+            if (self.fg_color_index) |idx| {
+                try writer.print("\\cf{d} ", .{idx});
+            }
+            if (self.bg_color_index) |idx| {
+                try writer.print("\\highlight{d} ", .{idx});
+            }
+        }
+    };
+
+    /// Returns a formatter that renders this style as RTF control words.
+    /// Note: For colors, the caller must manage the color table and provide
+    /// appropriate color indices via the formatter's fg_color_index and
+    /// bg_color_index fields.
+    pub fn formatterRtf(self: *const Style) RtfFormatter {
+        return .{ .style = self };
+    }
+
     /// `PackedStyle` represents the same data as `Style` but without padding,
     /// which is necessary for hashing via re-interpretation of the underlying
     /// bytes.
@@ -1069,4 +1132,163 @@ test "Style HTML formatting all palette colors with palette set" {
         "color: rgb(204, 102, 102);background-color: rgb(181, 189, 104);text-decoration-color: rgb(240, 198, 116);",
         builder.writer.buffered(),
     );
+}
+
+test "Style RTF formatting empty" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var builder: std.Io.Writer.Allocating = .init(alloc);
+    defer builder.deinit();
+
+    var style: Style = .{};
+    try builder.writer.print("{f}", .{style.formatterRtf()});
+    // Empty style should produce no RTF control codes
+    try testing.expectEqualStrings("", builder.writer.buffered());
+}
+
+test "Style RTF formatting bold" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var builder: std.Io.Writer.Allocating = .init(alloc);
+    defer builder.deinit();
+
+    var style: Style = .{ .flags = .{ .bold = true } };
+    try builder.writer.print("{f}", .{style.formatterRtf()});
+    try testing.expectEqualStrings("\\b ", builder.writer.buffered());
+}
+
+test "Style RTF formatting italic" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var builder: std.Io.Writer.Allocating = .init(alloc);
+    defer builder.deinit();
+
+    var style: Style = .{ .flags = .{ .italic = true } };
+    try builder.writer.print("{f}", .{style.formatterRtf()});
+    try testing.expectEqualStrings("\\i ", builder.writer.buffered());
+}
+
+test "Style RTF formatting underline single" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var builder: std.Io.Writer.Allocating = .init(alloc);
+    defer builder.deinit();
+
+    var style: Style = .{ .flags = .{ .underline = .single } };
+    try builder.writer.print("{f}", .{style.formatterRtf()});
+    try testing.expectEqualStrings("\\ul ", builder.writer.buffered());
+}
+
+test "Style RTF formatting underline double" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var builder: std.Io.Writer.Allocating = .init(alloc);
+    defer builder.deinit();
+
+    var style: Style = .{ .flags = .{ .underline = .double } };
+    try builder.writer.print("{f}", .{style.formatterRtf()});
+    try testing.expectEqualStrings("\\uldb ", builder.writer.buffered());
+}
+
+test "Style RTF formatting underline curly" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var builder: std.Io.Writer.Allocating = .init(alloc);
+    defer builder.deinit();
+
+    var style: Style = .{ .flags = .{ .underline = .curly } };
+    try builder.writer.print("{f}", .{style.formatterRtf()});
+    try testing.expectEqualStrings("\\ulwave ", builder.writer.buffered());
+}
+
+test "Style RTF formatting underline dotted" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var builder: std.Io.Writer.Allocating = .init(alloc);
+    defer builder.deinit();
+
+    var style: Style = .{ .flags = .{ .underline = .dotted } };
+    try builder.writer.print("{f}", .{style.formatterRtf()});
+    try testing.expectEqualStrings("\\uld ", builder.writer.buffered());
+}
+
+test "Style RTF formatting underline dashed" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var builder: std.Io.Writer.Allocating = .init(alloc);
+    defer builder.deinit();
+
+    var style: Style = .{ .flags = .{ .underline = .dashed } };
+    try builder.writer.print("{f}", .{style.formatterRtf()});
+    try testing.expectEqualStrings("\\uldash ", builder.writer.buffered());
+}
+
+test "Style RTF formatting strikethrough" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var builder: std.Io.Writer.Allocating = .init(alloc);
+    defer builder.deinit();
+
+    var style: Style = .{ .flags = .{ .strikethrough = true } };
+    try builder.writer.print("{f}", .{style.formatterRtf()});
+    try testing.expectEqualStrings("\\strike ", builder.writer.buffered());
+}
+
+test "Style RTF formatting fg color with index" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var builder: std.Io.Writer.Allocating = .init(alloc);
+    defer builder.deinit();
+
+    var style: Style = .{ .fg_color = .{ .rgb = .{ .r = 255, .g = 128, .b = 64 } } };
+    var formatter = style.formatterRtf();
+    formatter.fg_color_index = 1;
+    try builder.writer.print("{f}", .{formatter});
+    try testing.expectEqualStrings("\\cf1 ", builder.writer.buffered());
+}
+
+test "Style RTF formatting bg color with index" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var builder: std.Io.Writer.Allocating = .init(alloc);
+    defer builder.deinit();
+
+    var style: Style = .{ .bg_color = .{ .rgb = .{ .r = 32, .g = 64, .b = 96 } } };
+    var formatter = style.formatterRtf();
+    formatter.bg_color_index = 1;
+    try builder.writer.print("{f}", .{formatter});
+    try testing.expectEqualStrings("\\highlight1 ", builder.writer.buffered());
+}
+
+test "Style RTF formatting multiple flags" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var builder: std.Io.Writer.Allocating = .init(alloc);
+    defer builder.deinit();
+
+    var style: Style = .{ .flags = .{ .bold = true, .italic = true, .underline = .single } };
+    try builder.writer.print("{f}", .{style.formatterRtf()});
+    try testing.expectEqualStrings("\\b \\i \\ul ", builder.writer.buffered());
+}
+
+test "Style RTF formatting combined colors and flags" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var builder: std.Io.Writer.Allocating = .init(alloc);
+    defer builder.deinit();
+
+    var style: Style = .{
+        .fg_color = .{ .rgb = .{ .r = 255, .g = 0, .b = 0 } },
+        .bg_color = .{ .rgb = .{ .r = 0, .g = 0, .b = 255 } },
+        .flags = .{ .bold = true, .italic = true },
+    };
+    var formatter = style.formatterRtf();
+    formatter.fg_color_index = 1;
+    formatter.bg_color_index = 2;
+    try builder.writer.print("{f}", .{formatter});
+    const result = builder.writer.buffered();
+    try testing.expect(std.mem.indexOf(u8, result, "\\b ") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "\\i ") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "\\cf1 ") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "\\highlight2 ") != null);
 }
